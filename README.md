@@ -169,12 +169,27 @@ needing an identical server to hand, and a drill that can only run in one place 
 drill that does not get run.
 
 For the same reason it leaves out what is in the platform's own schemas (`SKIP_SCHEMAS`, default
-`metric_helpers user_management`, `verify` only). rock8 puts them into every database,
-and `metric_helpers` holds a function returning `SETOF public.pg_stat_statements`: with
-the extension skipped, that function fails with `type "public.pg_stat_statements" does
-not exist` and the drill stops before reaching a single application table. They hold no
-application data; the schemas themselves are still created, empty. Set `SKIP_SCHEMAS=`
-(empty) to restore their contents as well.
+`metric_helpers user_management zmon_utils cron`, `verify` only). rock8 puts them into
+every database, and `metric_helpers` holds a function returning `SETOF
+public.pg_stat_statements`: with the extension skipped, that function fails with `type
+"public.pg_stat_statements" does not exist` and the drill stops before reaching a single
+application table. They hold no application data; the schemas themselves are still
+created, empty. Set `SKIP_SCHEMAS=` (empty) to restore their contents as well. Foreign
+servers, user mappings and foreign tables go with the extensions too: they stand on a
+wrapper that is one (rock8 serves its log as `public.postgres_log_*` through `file_fdw`).
+
+**An application that keeps its tables in a schema of its own should set
+`VERIFY_SCHEMAS`** (space-separated, `verify` only): the drill then restores just those
+schemas and nothing the platform owns, so whatever rock8 adds next cannot stop it.
+
+```bash
+VERIFY_SCHEMAS=kynosport VERIFY_DATABASE_URL='postgresql://…/restore_check' mrestore verify
+```
+
+One thing neither setting covers: rock8 also has views over those foreign tables in
+`public` (`failed_authentication_*`). The tables are skipped, so the views fail to
+restore. For an application in `public` on such a database, the way out is its own
+schema plus `VERIFY_SCHEMAS`.
 
 The same drill against a local Postgres with SeaweedFS standing in for the destination
 (`BACKUP_PROVIDER=SeaweedFS`) is how this is tested before it is pointed at anything real.

@@ -88,22 +88,46 @@ cmd_into() {
     TMPDIR_RESTORE="$(mktemp -d)"
     trap 'rm -rf "$TMPDIR_RESTORE"' EXIT
     stream_dump "$key" >"$TMPDIR_RESTORE/dump"
-    pg_restore --list "$TMPDIR_RESTORE/dump" | grep -v 'EXTENSION' >"$TMPDIR_RESTORE/toc"
+    # A foreign server, its user mappings and its foreign tables stand on a wrapper
+    # that is itself an extension -- rock8 has `file_fdw` serving `pglog` and the
+    # `public.postgres_log_*` tables over it -- so they go with the extensions.
+    pg_restore --list "$TMPDIR_RESTORE/dump" |
+      grep -v 'EXTENSION' |
+      grep -Ev '^[0-9]+; [0-9]+ [0-9]+ (SERVER|USER MAPPING|FOREIGN TABLE) ' >"$TMPDIR_RESTORE/toc"
     # Skipping an extension is not enough on its own: a managed Postgres also brings
     # schemas of its own whose objects are built on those extensions -- rock8 dumps
-    # carry `metric_helpers` (a function returning SETOF public.pg_stat_statements)
-    # and `user_management` -- and the first of them stops the drill with "type ...
-    # does not exist". They belong to the platform, not to the application, so the
-    # drill leaves them out too. Space-separated; set SKIP_SCHEMAS= to keep them.
-    local -a skip_schemas=()
+    # carry `metric_helpers` (a function returning SETOF public.pg_stat_statements),
+    # `user_management`, `zmon_utils` (PL/Python) and `cron` (pg_cron's schema, which
+    # the skipped extension would have created) -- and the first of them stops the
+    # drill with "type ... does not exist". They belong to the platform, not to the
+    # application, so the drill leaves them out too. Space-separated; set
+    # SKIP_SCHEMAS= to keep them.
+    #
+    # VERIFY_SCHEMAS turns that round: restore only the named schemas. For an
+    # application that keeps its tables out of `public` it is the sturdier choice,
+    # since whatever the platform adds next lands outside the restore instead of
+    # stopping it. pg_restore --schema leaves out the CREATE SCHEMA itself, hence the
+    # explicit one.
+    local -a schema_args=()
     local schema
-    for schema in ${SKIP_SCHEMAS-metric_helpers user_management}; do
-      skip_schemas+=(--exclude-schema="$schema")
-    done
+    if [[ -n "${VERIFY_SCHEMAS:-}" ]]; then
+      for schema in $VERIFY_SCHEMAS; do
+        psql "$target" --quiet --command "CREATE SCHEMA IF NOT EXISTS \"$schema\";"
+        schema_args+=(--schema="$schema")
+      done
+    else
+      for schema in ${SKIP_SCHEMAS-metric_helpers user_management zmon_utils cron}; do
+        schema_args+=(--exclude-schema="$schema")
+      done
+    fi
     pg_restore --dbname="$target" --no-owner --no-privileges --clean --if-exists \
-      --exit-on-error --use-list="$TMPDIR_RESTORE/toc" "${skip_schemas[@]}" \
+      --exit-on-error --use-list="$TMPDIR_RESTORE/toc" "${schema_args[@]}" \
       "$TMPDIR_RESTORE/dump"
-    log "restore ok (extensions and platform schemas skipped)"
+    if [[ -n "${VERIFY_SCHEMAS:-}" ]]; then
+      log "restore ok (only $VERIFY_SCHEMAS, extensions skipped)"
+    else
+      log "restore ok (extensions and platform schemas skipped)"
+    fi
   else
     stream_dump "$key" |
       pg_restore --dbname="$target" --no-owner --no-privileges --clean --if-exists --exit-on-error
