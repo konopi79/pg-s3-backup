@@ -24,10 +24,12 @@ WORK="$(mktemp -d)"
 DEST_BUCKET=offsite
 SRC_BUCKET=uploads
 ROWS=20000
+SHOP_ROWS=100
 # Deliberately not "postgres": a restore that silently went to the wrong database
 # would still pass a row count taken from the wrong database.
 APP_DB=app
 SCRATCH_DB=restore_check
+SCHEMA_DB=restore_schema
 
 S3_KEY=e2etestkey
 S3_SECRET=e2etestsecret
@@ -127,6 +129,19 @@ docker exec "$PG" psql -U postgres -d "$APP_DB" --quiet -c '
   CREATE SCHEMA user_management;
   CREATE FUNCTION user_management.random_password(length integer) RETURNS text
     LANGUAGE sql AS $$ SELECT md5(random()::text) $$;'
+
+say "seed: a foreign table over file_fdw, and an application schema of its own"
+# rock8 serves its log as foreign tables (`public.postgres_log_*` on server `pglog`
+# over file_fdw). With the extension skipped, CREATE SERVER fails with 'foreign-data
+# wrapper "file_fdw" does not exist' unless the drill drops the foreign objects too.
+# The `shop` schema is for VERIFY_SCHEMAS: an application kept out of `public`.
+docker exec "$PG" psql -U postgres -d "$APP_DB" --quiet -c "
+  CREATE EXTENSION file_fdw;
+  CREATE SERVER pglog FOREIGN DATA WRAPPER file_fdw;
+  CREATE FOREIGN TABLE public.postgres_log_0 (line text) SERVER pglog OPTIONS (filename '/dev/null');
+  CREATE SCHEMA shop;
+  CREATE TABLE shop.orders (id serial PRIMARY KEY, total numeric NOT NULL);
+  INSERT INTO shop.orders (total) SELECT g FROM generate_series(1, $SHOP_ROWS) g;"
 for n in 1 2 3; do printf 'upload %s\n' "$n" >"$WORK/file$n.txt"; done
 s3 copy /w "d:$SRC_BUCKET" --include 'file?.txt'
 
@@ -224,6 +239,23 @@ say "check: the rows are actually there"
 restored="$(docker exec "$PG" psql -U postgres -d "$SCRATCH_DB" --tuples-only --no-align \
   -c 'SELECT count(*) FROM notes;' | tr -d '[:space:]')"
 [[ "$restored" == "$ROWS" ]] || fail "restored $restored rows, expected $ROWS"
+
+say "verify with VERIFY_SCHEMAS: only the application's schema"
+docker exec "$PG" psql -U postgres --quiet -c "CREATE DATABASE $SCHEMA_DB;"
+docker run --rm --network "$NET" "${restore_env[@]}" -v "$WORK/key.age:/key:ro" \
+  -e VERIFY_SCHEMAS=shop \
+  -e "VERIFY_DATABASE_URL=postgresql://postgres:postgres@postgres:5432/$SCHEMA_DB" \
+  --entrypoint restore.sh "$IMAGE" verify 2>&1 | tee "$WORK/verify-schema.log"
+grep -q 'restore ok (only shop' "$WORK/verify-schema.log" ||
+  fail "restore with VERIFY_SCHEMAS did not report success"
+restored_shop="$(docker exec "$PG" psql -U postgres -d "$SCHEMA_DB" --tuples-only --no-align \
+  -c 'SELECT count(*) FROM shop.orders;' | tr -d '[:space:]')"
+[[ "$restored_shop" == "$SHOP_ROWS" ]] ||
+  fail "restored $restored_shop orders, expected $SHOP_ROWS"
+others="$(docker exec "$PG" psql -U postgres -d "$SCHEMA_DB" --tuples-only --no-align \
+  -c "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('shop', 'pg_catalog', 'information_schema');" |
+  tr -d '[:space:]')"
+[[ "$others" == "0" ]] || fail "VERIFY_SCHEMAS=shop restored $others tables outside shop"
 
 say "check: restoring files puts them back"
 s3 deletefile "d:$SRC_BUCKET/file2.txt"
